@@ -1,0 +1,6 @@
+{
+  "executable": "D:\\diy\\try\\pic\\laptop\\tools\\realesrgan-ncnn-vulkan.exe",
+  "model": "realesr-animevideov3",
+  "scale": 2,
+  "tile": 256
+}
