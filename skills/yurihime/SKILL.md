@@ -9,6 +9,8 @@ description: 编排 ichicomi.com「無料」漫画抓取、超分清晰化、简
 
 如遇抓取渲染、路径、标点或校验异常，先查阅 [troubleshooting.md](references/troubleshooting.md)。
 
+遇到一迅社以外的网站，先在 `references/other_kaisya/` 查找对应站点的方案（如 [Kadokawa／ComicWalker](references/other_kaisya/kadokawa.md)）；没有现成方案时，参照现有工作流，按该站公开网页的实际阅读方式完成章节筛选、抓取、页数核对和本地归档。
+
 ## 1. 启动交互与阶段入口
 
 本流程按计算与认知负载拆分为两个可独立运行的阶段（参考工作区 `模型选择.txt`）：
