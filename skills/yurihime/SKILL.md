@@ -52,6 +52,8 @@ description: 编排 ichicomi.com「無料」漫画抓取、超分清晰化、简
 - 若 Windows 受限环境在 `sync_playwright()` 创建通信管道报 `WinError 5`，按 [troubleshooting.md](references/troubleshooting.md) 请求沙箱外执行权限后重试。
 - 脚本基础模式仅输出 `yuan\` 与 `meta.json`（含来源 URL、标题、页数与文件列表），不再默认生成随后会被删除的原版 PDF/MD；选择「仅日语原版」时加 `--export-raw`（原子落盘 `.md` 与 `.pdf`）。
 - 脚本内置画布网格墨迹判定、阅读器页数与画布节点双校验、往返补扫重试及目录名过滤（防 `ログイン` 误命中、保留小数话如 `12.5`）。单话校验仍缺页时落入 `_incomplete\` 留待介入，不覆盖既有 `yuan\`，其余话继续执行。
+- 系列页按章节 ID 去重。`--episode` 精确匹配话号（含小数和前后篇）或完整话名。匹配话号时忽略标题开头的方括号标签，支持连字符分篇，例如 `1-前編`。自动选目录时优先复用来源 ID 一致的旧目录，重号或无话号章节可按 `ep_<章节ID>` 分别保存。
+- 批量清单的 `episode_dir_name` 如有填写，必须是作品目录下的合法单级目录名。`--batch-json` 默认跳过已归档章节，通过 `meta.json` 中可用的 `page_count` 和 `official_main_pages` 核对其他章节的原图页数。缺原图或页数与记录不符时补抓。已就绪的原图只在显式加 `--force` 时重抓，单独加 `--export-raw` 时复用原图补导出。`--batch-json` 与 `--dry-run` 同用时只读取清单及现有产物，按 `SKIP_ARCHIVED` / `SKIP_EXISTS` / `NEED_EXPORT_RAW` / `NEED_CAPTURE` 输出计划动作。直链缺页或单话处理异常与 `--fail-on-incomplete` 同用时退出码为 `2`。
 - 常用命令：
   ```powershell
   # 全量检查缺失免费章节（仅输出 yuan/ 与 meta.json）

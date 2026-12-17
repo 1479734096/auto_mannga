@@ -1,11 +1,13 @@
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import json
 import os
 import re
 import shutil
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Optional, Tuple
+from unicodedata import normalize
 from urllib.parse import quote, urlparse
 
 import numpy as np
@@ -37,6 +39,10 @@ UI_TITLE_BLACKLIST = {
     "ichicomi",
     "login",
 }
+EPISODE_PART = (
+    r"(?:[\s_\-‐‑–—−]*(?:\(\s*(前編|後編|前|後|上|下)\s*\)"
+    r"|(前編|後編|前|後|上|下)(?=$|[\s(:、・「])))?"
+)
 
 
 def page_order(path: Path):
@@ -46,6 +52,17 @@ def page_order(path: Path):
 
 def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
+
+
+def validate_batch_directory_name(name: str, field: str) -> None:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name.endswith((" ", "."))
+        or re.search(r'[\x00-\x1f\\/:*?"<>|]', name)
+        or PureWindowsPath(name).is_reserved()
+    ):
+        raise ValueError(f"{field} 必须是合法的单级目录名，收到 {name!r}")
 
 
 def extract_episode_dir_name(title: str, episode_url: Optional[str] = None) -> str:
@@ -78,6 +95,66 @@ def extract_episode_dir_name(title: str, episode_url: Optional[str] = None) -> s
             return f"ep_{sanitize_filename(tail)}"
 
     raise ValueError(f"无法从标题或 URL 提取有效话数目录名：title={title!r}, url={episode_url!r}")
+
+
+def episode_id_from_url(url: str) -> Optional[str]:
+    match = re.fullmatch(r"/episode/([A-Za-z0-9_-]+)/?", urlparse(url).path)
+    return match.group(1) if match else None
+
+
+def normalize_episode_title(title: str) -> str:
+    return " ".join(normalize("NFKC", title).split())
+
+
+def episode_number(title: str, *, exact: bool = False) -> Optional[str]:
+    title = normalize_episode_title(title)
+    title = re.sub(r"^(?:(?:【[^】]+】|\[[^\]]+\])\s*)+", "", title)
+    match = re.fullmatch(r"(?:第\s*)?(\d+(?:\.\d+)?)(?:\s*話)?" + EPISODE_PART, title)
+    if not match and not exact:
+        match = re.match(r"(?:第\s*)?(\d+(?:\.\d+)?)\s*話" + EPISODE_PART, title)
+    if not match:
+        return None
+    number, parenthesized_part, part = match.groups()
+    suffix = parenthesized_part or part
+    return f"{number}_{suffix}" if suffix else number
+
+
+def resolve_episode_directory(work_dir: Path, title: str, url: str, *, prefer_id: bool = False) -> Path:
+    legacy_name = extract_episode_dir_name(title, episode_url=url)
+    episode_id = episode_id_from_url(url)
+    if not episode_id:
+        return work_dir / legacy_name
+
+    id_dir = work_dir / f"ep_{episode_id}"
+    if id_dir.is_dir():
+        return id_dir
+
+    number = episode_number(title)
+    # 旧版可能把有分篇的章节存进不带分篇的数字目录，按来源 ID 认回旧目录。
+    base_number = number.partition("_")[0] if number else None
+    occupied = set()
+    for name in dict.fromkeys(n for n in (legacy_name, number, base_number) if n):
+        directory = work_dir / name
+        for manifest in (directory / "meta.json", directory / "_incomplete" / "report.json"):
+            if not manifest.is_file():
+                continue
+            try:
+                metadata = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                occupied.add(name)
+                break
+            owner_url = metadata.get("episode_url") if isinstance(metadata, dict) else None
+            owner = episode_id_from_url(owner_url) if isinstance(owner_url, str) else None
+            if owner == episode_id:
+                return directory
+            if owner:
+                occupied.add(name)
+                break
+
+    # 数字目录可能是早期无来源元数据的归档。同名或无话号章节使用独立 ID。
+    if number and not prefer_id and number not in occupied:
+        return work_dir / number
+    return id_dir
 
 
 def list_images(directory: Path) -> List[Path]:
@@ -309,7 +386,7 @@ def collect_episodes_from_work_page(
     page.wait_for_timeout(800)
 
     episodes: List[Dict] = []
-    seen_titles = set()
+    seen_ids = set()
 
     def extract_current_tab():
         for _ in range(30):
@@ -338,9 +415,8 @@ def collect_episodes_from_work_page(
                 const title = (h4.innerText || '').trim();
                 const dateEl = li.querySelector('time');
                 const dateText = dateEl ? (dateEl.innerText || '').trim() : '';
-                const a = li.closest('a') || li.querySelector('a[href*="/episode/"]');
-                const parentA = li.parentElement && li.parentElement.tagName === 'A' ? li.parentElement : null;
-                const href = (parentA && parentA.href) || (a && a.href) || (li.className.includes('current-readable-product') ? currentUrl : '');
+                const a = li.closest('a[href*="/episode/"]') || li.querySelector('a[href*="/episode/"]');
+                const href = (a && a.href) || (li.className.includes('current-readable-product') ? currentUrl : '');
                 const isFree = !!li.querySelector('[class*="is-free"]') || /無料/.test(li.innerText || '');
                 const priceEl = li.querySelector('[class*="price"]');
                 const priceText = priceEl ? (priceEl.innerText || '').trim() : '';
@@ -351,10 +427,11 @@ def collect_episodes_from_work_page(
             page.url,
         )
         for it in items:
-            key = it["title"]
-            if key not in seen_titles:
-                seen_titles.add(key)
-                episodes.append(it)
+            episode_id = episode_id_from_url(it["href"])
+            if not episode_id or episode_id in seen_ids:
+                continue
+            seen_ids.add(episode_id)
+            episodes.append(it)
 
     extract_current_tab()
 
@@ -893,12 +970,28 @@ def yuan_is_ready(ep_dir: Path) -> bool:
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            expected = meta.get("page_count")
-            if isinstance(expected, int) and expected > 0 and len(imgs) != expected:
-                return False
         except Exception:
-            pass
+            return False
+        if not isinstance(meta, dict):
+            return False
+        expected = meta.get("page_count")
+        if isinstance(expected, int) and expected > 0 and len(imgs) != expected:
+            return False
+        official = meta.get("official_main_pages")
+        if isinstance(official, int) and official > 0 and len(imgs) != official:
+            return False
     return True
+
+
+def raw_export_is_ready(ep_dir: Path, base_name: str) -> bool:
+    imgs = list_images(ep_dir / "yuan")
+    md_path = ep_dir / f"{base_name}.md"
+    return (
+        bool(imgs)
+        and md_path.is_file()
+        and md_path.stat().st_size > 0
+        and is_valid_pdf(ep_dir / f"{base_name}.pdf", expected_pages=len(imgs))
+    )
 
 
 def main() -> None:
@@ -907,20 +1000,67 @@ def main() -> None:
     )
     parser.add_argument("--series-url", default=DEFAULT_SERIES_URL, help="Series or listing URL on ichicomi.com")
     parser.add_argument("--works", nargs="*", default=DEFAULT_WORKS, help="Target work titles")
-    parser.add_argument("--episode", default=None, help="Specific episode number/title to fetch")
+    parser.add_argument("--episode", default=None, help="Exact episode number or title to fetch from a series")
     parser.add_argument("--episode-url", default=None, help="Direct episode URL to fetch")
-    parser.add_argument("--batch-json", default=None, help="JSON list of {work_name, episode_url, episode_dir_name?, episode_title?} to fetch")
+    parser.add_argument(
+        "--batch-json",
+        default=None,
+        help="JSON list of {work_name, episode_url, episode_dir_name?, episode_title?} to fetch (skips ready yuan/ unless --force)",
+    )
     parser.add_argument("--output-root", default=str(DEFAULT_OUTPUT_ROOT), help="Root output directory")
     parser.add_argument("--scan-all-tabs", action="store_true", help="Scan all pagination tabs in episode list")
     parser.add_argument("--export-raw", action="store_true", help="Export original Markdown and A4 PDF alongside yuan/")
     parser.add_argument("--max-retries", type=int, default=3, help="Extra sweep passes when canvas pages are missed")
-    parser.add_argument("--dry-run", action="store_true", help="Only inspect episode status without capturing")
-    parser.add_argument("--force", action="store_true", help="Overwrite existing yuan images and raw MD/PDF")
+    parser.add_argument("--dry-run", action="store_true", help="Preview episode actions without writing output")
+    parser.add_argument("--force", action="store_true", help="Force re-capture and overwrite existing yuan images and raw MD/PDF across all modes")
     parser.add_argument("--fail-on-incomplete", action="store_true", help="Exit with code 2 if any episode is incomplete or fails")
     args = parser.parse_args()
 
     output_root = Path(args.output_root)
     summary = {"captured": [], "skipped": [], "incomplete": [], "failed": []}
+
+    def batch_target(item: Dict) -> Tuple[str, str, str, Path]:
+        work_name = item["work_name"]
+        url = item["episode_url"]
+        title = item.get("episode_title") or ""
+        work_dir_name = sanitize_filename(work_name)
+        validate_batch_directory_name(work_dir_name, "work_name")
+        work_dir = output_root / work_dir_name
+        directory_name = item.get("episode_dir_name")
+        if directory_name is None:
+            directory = resolve_episode_directory(work_dir, title, url)
+        else:
+            validate_batch_directory_name(directory_name, "episode_dir_name")
+            directory = work_dir / directory_name
+
+        resolved_work_dir = output_root.resolve() / work_dir_name
+        if work_dir.resolve() != resolved_work_dir or directory.resolve() != resolved_work_dir / directory.name:
+            raise ValueError(f"章节目录必须位于作品目录内，收到 {directory}")
+        return work_name, url, title, directory
+
+    if args.batch_json:
+        batch_items = json.loads(Path(args.batch_json).read_text(encoding="utf-8"))
+        for index, item in enumerate(batch_items, start=1):
+            try:
+                work_name, url, _, ep_dir = batch_target(item)
+            except (ValueError, OSError) as exc:
+                parser.error(f"--batch-json 第 {index} 项目录无效，{exc}")
+            if args.dry_run:
+                base_name = f"{sanitize_filename(work_name)}{ep_dir.name}"
+                if not args.force and has_archived_localization(ep_dir, base_name):
+                    status = "SKIP_ARCHIVED"
+                else:
+                    has_yuan = yuan_is_ready(ep_dir)
+                    raw_ready = (not args.export_raw) or raw_export_is_ready(ep_dir, base_name)
+                    if has_yuan and raw_ready and not args.force:
+                        status = "SKIP_EXISTS"
+                    elif has_yuan and not args.force:
+                        status = "NEED_EXPORT_RAW"
+                    else:
+                        status = "NEED_CAPTURE"
+                print(f"[DRY_RUN] {work_name}/{ep_dir.name} ({status}) url={url}", flush=True)
+        if args.dry_run:
+            return
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -935,16 +1075,10 @@ def main() -> None:
 
         try:
             if args.batch_json:
-                batch_items = json.loads(Path(args.batch_json).read_text(encoding="utf-8"))
                 total_batch = len(batch_items)
                 for b_idx, item in enumerate(batch_items, start=1):
-                    work_name = item["work_name"]
-                    ep_url = item["episode_url"]
-                    ep_title = item.get("episode_title") or ""
-                    ep_dir_name = item.get("episode_dir_name") or ""
-                    if not ep_dir_name:
-                        ep_dir_name = extract_episode_dir_name(ep_title, episode_url=ep_url)
-                    ep_dir = output_root / sanitize_filename(work_name) / ep_dir_name
+                    work_name, ep_url, ep_title, ep_dir = batch_target(item)
+                    ep_dir_name = ep_dir.name
                     base_name = f"{sanitize_filename(work_name)}{ep_dir_name}"
                     print(
                         f"\n[BATCH {b_idx}/{total_batch}] {work_name}/{ep_dir_name} ({ep_title}) -> {ep_url}",
@@ -954,10 +1088,86 @@ def main() -> None:
                         print(f"[SKIP_ARCHIVED] {work_name}/{ep_dir_name}", flush=True)
                         summary["skipped"].append(f"{work_name}/{ep_dir_name}")
                         continue
+
+                    has_yuan = yuan_is_ready(ep_dir)
+                    raw_ready = (not args.export_raw) or raw_export_is_ready(ep_dir, base_name)
+                    if has_yuan and raw_ready and not args.force:
+                        print(f"[SKIP_EXISTS] {work_name}/{ep_dir_name} -> {ep_dir}", flush=True)
+                        summary["skipped"].append(f"{work_name}/{ep_dir_name}")
+                        continue
+
                     try:
+                        if not has_yuan or args.force:
+                            res = capture_episode_pages(
+                                page,
+                                ep_url,
+                                ep_dir,
+                                work_name,
+                                ep_dir_name,
+                                ep_title,
+                                max_retry_passes=args.max_retries,
+                            )
+                            if res["status"] != "ok":
+                                print(
+                                    f"[INCOMPLETE] {work_name}/{ep_dir_name} captured={res['captured_pages']}/"
+                                    f"{res.get('official_main_pages') or res['expected_canvas_count']} -> {ep_dir / '_incomplete'}",
+                                    flush=True,
+                                )
+                                summary["incomplete"].append(f"{work_name}/{ep_dir_name}")
+                                continue
+                            print(
+                                f"[CAPTURED] {work_name}/{ep_dir_name} pages={res['page_count']}/{res.get('official_main_pages')}",
+                                flush=True,
+                            )
+                            summary["captured"].append(f"{work_name}/{ep_dir_name}")
+                        else:
+                            print(f"[REUSE_YUAN] {work_name}/{ep_dir_name}", flush=True)
+
+                        if args.export_raw:
+                            md_out, pdf_out = generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
+                            print(f"[EXPORT_RAW] md={md_out}, pdf={pdf_out}", flush=True)
+                    except Exception as exc:
+                        print(f"[ERROR] {work_name}/{ep_dir_name}: {exc}", flush=True)
+                        summary["failed"].append(f"{work_name}/{ep_dir_name}: {exc}")
+
+            elif args.episode_url:
+                if not args.works:
+                    raise RuntimeError("Please pass --works <work_name> when using --episode-url")
+                work_name = args.works[0]
+                try:
+                    page.goto(args.episode_url, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(1500)
+                    if page.locator(".js-viewer-content").count() == 0:
+                        print(f"[SKIP_PAID_OR_LOCKED] {work_name} ({args.episode_url}) viewer unavailable", flush=True)
+                        return
+
+                    detected_title = extract_page_episode_title(page, work_name)
+                    ep_title = args.episode or detected_title
+                    directory_title = ep_title.rsplit(" / ", 1)[-1] if not args.episode else ep_title
+                    ep_dir = resolve_episode_directory(
+                        output_root / sanitize_filename(work_name), directory_title, args.episode_url,
+                    )
+                    ep_dir_name = ep_dir.name
+                    base_name = f"{sanitize_filename(work_name)}{ep_dir_name}"
+                    print(
+                        f"[TARGET] {work_name} / {ep_dir_name} (title={ep_title!r}, url={args.episode_url})",
+                        flush=True,
+                    )
+
+                    if not args.force and has_archived_localization(ep_dir, base_name):
+                        print(f"[SKIP_ARCHIVED] {work_name} {ep_dir_name} -> {ep_dir}", flush=True)
+                        summary["skipped"].append(f"{work_name}/{ep_dir_name}")
+                        return
+
+                    if args.dry_run:
+                        status = "READY_YUAN" if yuan_is_ready(ep_dir) else "NEED_CAPTURE"
+                        print(f"[DRY_RUN] {work_name} {ep_dir_name} ({status})", flush=True)
+                        return
+
+                    if args.force or not yuan_is_ready(ep_dir):
                         res = capture_episode_pages(
                             page,
-                            ep_url,
+                            args.episode_url,
                             ep_dir,
                             work_name,
                             ep_dir_name,
@@ -967,77 +1177,26 @@ def main() -> None:
                         if res["status"] != "ok":
                             print(
                                 f"[INCOMPLETE] {work_name}/{ep_dir_name} captured={res['captured_pages']}/"
-                                f"{res.get('official_main_pages') or res['expected_canvas_count']} -> {ep_dir / '_incomplete'}",
+                                f"{res['expected_canvas_count']} reader={res['reader_total_pages']} -> {ep_dir / '_incomplete'}",
                                 flush=True,
                             )
                             summary["incomplete"].append(f"{work_name}/{ep_dir_name}")
                         else:
-                            print(
-                                f"[CAPTURED] {work_name}/{ep_dir_name} pages={res['page_count']}/{res.get('official_main_pages')}",
-                                flush=True,
-                            )
+                            print(f"[CAPTURED] {work_name}/{ep_dir_name} pages={res['page_count']}", flush=True)
                             summary["captured"].append(f"{work_name}/{ep_dir_name}")
-                            if args.export_raw:
-                                generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
-                    except Exception as exc:
-                        print(f"[ERROR] {work_name}/{ep_dir_name}: {exc}", flush=True)
-                        summary["failed"].append(f"{work_name}/{ep_dir_name}: {exc}")
 
-            elif args.episode_url:
-                if not args.works:
-                    raise RuntimeError("Please pass --works <work_name> when using --episode-url")
-                work_name = args.works[0]
-                page.goto(args.episode_url, wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_timeout(1500)
-                if page.locator(".js-viewer-content").count() == 0:
-                    print(f"[SKIP_PAID_OR_LOCKED] {work_name} ({args.episode_url}) viewer unavailable", flush=True)
-                    return
-
-                detected_title = extract_page_episode_title(page, work_name)
-                ep_title = args.episode or detected_title
-                ep_dir_name = extract_episode_dir_name(ep_title, episode_url=args.episode_url)
-                ep_dir = output_root / sanitize_filename(work_name) / ep_dir_name
-                base_name = f"{sanitize_filename(work_name)}{ep_dir_name}"
-                print(
-                    f"[TARGET] {work_name} / {ep_dir_name} (title={ep_title!r}, url={args.episode_url})",
-                    flush=True,
-                )
-
-                if not args.force and has_archived_localization(ep_dir, base_name):
-                    print(f"[SKIP_ARCHIVED] {work_name} {ep_dir_name} -> {ep_dir}", flush=True)
-                    summary["skipped"].append(f"{work_name}/{ep_dir_name}")
-                    return
-
-                if args.dry_run:
-                    status = "READY_YUAN" if yuan_is_ready(ep_dir) else "NEED_CAPTURE"
-                    print(f"[DRY_RUN] {work_name} {ep_dir_name} ({status})", flush=True)
-                    return
-
-                if args.force or not yuan_is_ready(ep_dir):
-                    res = capture_episode_pages(
-                        page,
-                        args.episode_url,
-                        ep_dir,
-                        work_name,
-                        ep_dir_name,
-                        ep_title,
-                        max_retry_passes=args.max_retries,
-                    )
-                    if res["status"] != "ok":
-                        print(
-                            f"[INCOMPLETE] {work_name}/{ep_dir_name} captured={res['captured_pages']}/"
-                            f"{res['expected_canvas_count']} reader={res['reader_total_pages']} -> {ep_dir / '_incomplete'}",
-                            flush=True,
-                        )
-                        summary["incomplete"].append(f"{work_name}/{ep_dir_name}")
-                        return
-                    print(f"[CAPTURED] {work_name}/{ep_dir_name} pages={res['page_count']}", flush=True)
-                    summary["captured"].append(f"{work_name}/{ep_dir_name}")
-
-                if args.export_raw:
-                    md_path, pdf_path = generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
-                    print(f"[EXPORT_RAW] md={md_path}, pdf={pdf_path}", flush=True)
+                    if args.export_raw and not summary["incomplete"]:
+                        md_path, pdf_path = generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
+                        print(f"[EXPORT_RAW] md={md_path}, pdf={pdf_path}", flush=True)
+                except Exception as exc:
+                    if not args.fail_on_incomplete:
+                        raise
+                    failure = f"{work_name} ({args.episode_url}): {exc}"
+                    print(f"[ERROR] {failure}", flush=True)
+                    summary["failed"].append(failure)
             else:
+                requested_title = normalize_episode_title(args.episode) if args.episode else None
+                requested_number = episode_number(requested_title, exact=True) if requested_title else None
                 entry_map = find_series_entry_urls(page, args.series_url, args.works)
                 print(f"[SERIES_ENTRIES] {entry_map}", flush=True)
                 for w in args.works:
@@ -1051,22 +1210,27 @@ def main() -> None:
                         scan_all_tabs=args.scan_all_tabs or bool(args.episode),
                     )
                     print(f"\n=== {work_name} (scanned {len(episodes)} episodes) ===", flush=True)
+                    number_counts = Counter(episode_number(ep["title"]) for ep in episodes)
+                    work_dir = output_root / sanitize_filename(work_name)
 
                     for ep in episodes:
                         ep_title = ep["title"]
-                        ep_dir_name = extract_episode_dir_name(ep_title, episode_url=ep.get("href"))
+                        number = episode_number(ep_title)
 
-                        if args.episode:
-                            want = extract_episode_dir_name(args.episode)
-                            if ep_dir_name != want and args.episode not in ep_title:
-                                continue
+                        if requested_number is not None and number != requested_number:
+                            continue
+                        if requested_title and requested_number is None and normalize_episode_title(ep_title) != requested_title:
+                            continue
 
                         if not ep["isFree"]:
                             if args.episode:
                                 print(f"[SKIP_PAID] {work_name} {ep_title} requires {ep['priceText'] or 'payment'}", flush=True)
                             continue
 
-                        ep_dir = output_root / sanitize_filename(work_name) / ep_dir_name
+                        ep_dir = resolve_episode_directory(
+                            work_dir, ep_title, ep["href"], prefer_id=number_counts[number] > 1,
+                        )
+                        ep_dir_name = ep_dir.name
                         base_name = f"{sanitize_filename(work_name)}{ep_dir_name}"
 
                         if not args.force and has_archived_localization(ep_dir, base_name):
@@ -1075,10 +1239,7 @@ def main() -> None:
                             continue
 
                         has_yuan = yuan_is_ready(ep_dir)
-                        raw_ready = (not args.export_raw) or (
-                            (ep_dir / f"{base_name}.md").is_file()
-                            and is_valid_pdf(ep_dir / f"{base_name}.pdf", expected_pages=len(list_images(ep_dir / "yuan")))
-                        )
+                        raw_ready = (not args.export_raw) or raw_export_is_ready(ep_dir, base_name)
 
                         if has_yuan and raw_ready and not args.force:
                             print(f"[SKIP_EXISTS] {work_name} {ep_title} -> {ep_dir}", flush=True)
