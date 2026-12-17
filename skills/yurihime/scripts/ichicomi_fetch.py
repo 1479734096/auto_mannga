@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
+import numpy as np
 import pymupdf as fitz
 from PIL import Image
 from playwright.sync_api import Page, sync_playwright
@@ -86,6 +87,59 @@ def list_images(directory: Path) -> List[Path]:
         (p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
         key=page_order,
     )
+
+
+def is_valid_image_file(img_path: Path) -> bool:
+    if not img_path.is_file() or img_path.stat().st_size == 0:
+        return False
+    try:
+        with Image.open(img_path) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
+
+
+def has_viewer_ui_chrome(img_path: Path) -> Optional[str]:
+    try:
+        with Image.open(img_path) as im:
+            a = np.asarray(im.convert("L").resize((200, 280), Image.Resampling.BILINEAR), dtype=np.float32)
+    except Exception as exc:
+        return f"open_err:{exc}"
+    # 底部 35% 留白 + 中段阅读器深灰工具栏
+    b35 = a[185:, :]
+    if float(b35.min()) >= 250.0 and float(b35.mean()) >= 254.0:
+        mid = a[110:185, :]
+        rm = mid.mean(axis=1)
+        rs = mid.std(axis=1)
+        if int(np.sum((rm > 25) & (rm < 85) & (rs < 38))) >= 2:
+            return "ui_bar_scroll"
+    return None
+
+
+def find_duplicate_frame_pairs(ordered_items: List[Tuple[int, Path]]) -> List[Tuple[int, int, int, float]]:
+    sigs = []
+    for idx, p in ordered_items:
+        try:
+            with Image.open(p) as im:
+                g = im.convert("L")
+                a64 = np.asarray(g.resize((64, 64), Image.Resampling.BILINEAR), dtype=np.float32)
+                if float(a64.std()) < 5.0:
+                    continue
+                h16 = np.asarray(g.resize((16, 16), Image.Resampling.BILINEAR), dtype=np.float32)
+                bits = (h16 > h16.mean()).flatten()
+                sigs.append((idx, bits, a64))
+        except Exception:
+            continue
+    dups = []
+    for i in range(len(sigs)):
+        for j in range(i + 1, len(sigs)):
+            dist = int(np.sum(sigs[i][1] != sigs[j][1]))
+            if dist <= 4:
+                mae = float(np.mean(np.abs(sigs[i][2] - sigs[j][2])))
+                if mae < 4.5:
+                    dups.append((sigs[i][0], sigs[j][0], dist, round(mae, 2)))
+    return dups
 
 
 def is_valid_pdf(pdf_path: Path, expected_pages: Optional[int] = None) -> bool:
@@ -324,16 +378,59 @@ def inspect_viewer_expected_pages(page: Page) -> Dict:
     return page.evaluate(
         """() => {
         const viewer = document.querySelector('.js-viewer-content');
-        if (!viewer) return {totalChildren: 0, pageIndices: [], readerTotal: null};
-        const pageIndices = [];
-        Array.from(viewer.children).forEach((el, idx) => {
-            const cls = el.className || '';
-            if (cls.includes('hide') || cls.includes('back-matter-area')) return;
-            if (el.querySelector('img[src*="link-slot-series"]')) return;
-            if (el.querySelector('canvas.js-page-image')) {
-                pageIndices.push(idx);
-            }
-        });
+        if (!viewer) {
+            return {
+                totalChildren: 0,
+                pageIndices: [],
+                readerTotal: null,
+                officialMainCount: null,
+                epPagesTotal: 0,
+            };
+        }
+        const children = Array.from(viewer.children);
+        let officialMainIndices = [];
+        let officialMainCount = null;
+        let epPagesTotal = 0;
+
+        const epScript = document.querySelector('#episode-json');
+        if (epScript && epScript.dataset && epScript.dataset.value) {
+            try {
+                const parsed = JSON.parse(epScript.dataset.value);
+                const pages = parsed?.readableProduct?.pageStructure?.pages || [];
+                epPagesTotal = pages.length;
+                if (pages.length > 0) {
+                    pages.forEach((p, idx) => {
+                        if (p && p.type === 'main') {
+                            officialMainIndices.push(idx);
+                        }
+                    });
+                    if (officialMainIndices.length > 0) {
+                        officialMainCount = officialMainIndices.length;
+                    }
+                }
+            } catch (e) {}
+        }
+
+        let pageIndices = [];
+        if (officialMainCount !== null && epPagesTotal === children.length) {
+            pageIndices = officialMainIndices.filter(idx => {
+                const el = children[idx];
+                if (!el) return false;
+                const cls = el.className || '';
+                if (cls.includes('hide') || cls.includes('back-matter-area')) return false;
+                if (el.querySelector('img[src*="link-slot-series"]')) return false;
+                return true;
+            });
+        } else {
+            children.forEach((el, idx) => {
+                const cls = el.className || '';
+                if (cls.includes('hide') || cls.includes('back-matter-area')) return;
+                if (el.querySelector('img[src*="link-slot-series"]')) return;
+                if (el.tagName === 'P' || el.querySelector('canvas.js-page-image')) {
+                    pageIndices.push(idx);
+                }
+            });
+        }
 
         // 尝试从阅读器页码指示器或滑块读取总页数
         let readerTotal = null;
@@ -359,9 +456,11 @@ def inspect_viewer_expected_pages(page: Page) -> Dict:
             }
         }
         return {
-            totalChildren: viewer.children.length,
+            totalChildren: children.length,
             pageIndices,
             readerTotal,
+            officialMainCount,
+            epPagesTotal,
         };
     }"""
     )
@@ -418,7 +517,7 @@ def canvas_paint_state(page: Page, idx: int) -> str:
     )
 
 
-def wait_canvas_ready(page: Page, idx: int, max_polls: int = 35, poll_ms: int = 200) -> bool:
+def wait_canvas_ready(page: Page, idx: int, max_polls: int = 50, poll_ms: int = 200) -> bool:
     white_streak = 0
     for _ in range(max_polls):
         state = canvas_paint_state(page, idx)
@@ -442,7 +541,7 @@ def capture_episode_pages(
     work_name: str,
     ep_dir_name: str,
     ep_title: str,
-    max_retry_passes: int = 2,
+    max_retry_passes: int = 3,
 ) -> Dict:
     ep_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = ep_dir / "_yuan_staging"
@@ -468,50 +567,145 @@ def capture_episode_pages(
     viewer_info = inspect_viewer_expected_pages(page)
     expected_indices: List[int] = list(viewer_info["pageIndices"])
     reader_total: Optional[int] = viewer_info["readerTotal"]
+    official_main_pages: Optional[int] = viewer_info.get("officialMainCount")
     total_children = viewer_info["totalChildren"]
+    strict_indices = official_main_pages is not None and len(expected_indices) == official_main_pages
 
     captured_indices: Dict[int, Path] = {}
-    max_steps = max(total_children + 8, len(expected_indices) + 10)
+    max_steps = max(
+        total_children + 15,
+        len(expected_indices) + 15,
+        (official_main_pages or 0) + 15,
+        60,
+    )
+
+    def get_stable_canvas_clip(idx: int, max_checks: int = 10) -> Optional[Dict[str, float]]:
+        prev = None
+        for _ in range(max_checks):
+            rect = page.evaluate(
+                """(idx) => {
+                const viewer = document.querySelector('.js-viewer-content');
+                if (!viewer) return null;
+                const el = viewer.children[idx];
+                if (!el) return null;
+                const c = el.querySelector('canvas.js-page-image');
+                if (!c || c.width < 100 || c.height < 100) return null;
+                const r = c.getBoundingClientRect();
+                return {
+                    left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                    width: r.width, height: r.height,
+                    vw: window.innerWidth, vh: window.innerHeight,
+                };
+            }""",
+                idx,
+            )
+            if not rect:
+                page.wait_for_timeout(150)
+                prev = None
+                continue
+            in_view = (
+                rect["width"] > 100
+                and rect["height"] > 100
+                and rect["left"] >= -4
+                and rect["right"] <= rect["vw"] + 4
+                and rect["top"] >= -4
+                and rect["bottom"] <= rect["vh"] + 4
+            )
+            if not in_view:
+                return None
+            if (
+                prev is not None
+                and abs(rect["left"] - prev["left"]) < 1.5
+                and abs(rect["top"] - prev["top"]) < 1.5
+                and abs(rect["width"] - prev["width"]) < 1.5
+                and abs(rect["height"] - prev["height"]) < 1.5
+            ):
+                x = max(0.0, float(rect["left"]))
+                y = max(0.0, float(rect["top"]))
+                w = min(float(rect["vw"]) - x, float(rect["right"]) - x)
+                h = min(float(rect["vh"]) - y, float(rect["bottom"]) - y)
+                if w > 100 and h > 100:
+                    return {"x": x, "y": y, "width": w, "height": h}
+                return None
+            prev = rect
+            page.wait_for_timeout(150)
+        return None
 
     def scan_visible(only_missing: bool = False) -> None:
-        candidates = page.evaluate(
-            """() => {
-            const viewer = document.querySelector('.js-viewer-content');
-            if (!viewer) return [];
-            const vw = window.innerWidth;
-            const out = [];
-            Array.from(viewer.children).forEach((el, idx) => {
-                const cls = el.className || '';
-                if (cls.includes('hide') || cls.includes('back-matter-area')) return;
-                if (el.querySelector('img[src*="link-slot-series"]')) return;
-                const canvas = el.querySelector('canvas.js-page-image');
-                if (!canvas) return;
-                const r = canvas.getBoundingClientRect();
-                if (r.width > 100 && r.height > 100 && r.right > 0 && r.left < vw) {
-                    out.push(idx);
+        if strict_indices:
+            candidates = page.evaluate(
+                """(targetIndices) => {
+                const viewer = document.querySelector('.js-viewer-content');
+                if (!viewer) return [];
+                const vw = window.innerWidth;
+                const out = [];
+                for (const idx of targetIndices) {
+                    const el = viewer.children[idx];
+                    if (!el) continue;
+                    const cls = el.className || '';
+                    if (cls.includes('hide') || cls.includes('back-matter-area')) continue;
+                    const r = el.getBoundingClientRect();
+                    const cx = (r.left + r.right) / 2.0;
+                    if (r.width > 50 && r.height > 50 && cx >= 0 && cx <= vw) {
+                        out.push(idx);
+                    }
                 }
-            });
-            return out;
-        }"""
-        )
+                return out;
+            }""",
+                expected_indices,
+            )
+        else:
+            candidates = page.evaluate(
+                """() => {
+                const viewer = document.querySelector('.js-viewer-content');
+                if (!viewer) return [];
+                const vw = window.innerWidth;
+                const out = [];
+                Array.from(viewer.children).forEach((el, idx) => {
+                    const cls = el.className || '';
+                    if (cls.includes('hide') || cls.includes('back-matter-area')) return;
+                    if (el.querySelector('img[src*="link-slot-series"]')) return;
+                    const target = el.querySelector('canvas.js-page-image') || (el.tagName === 'P' ? el : null);
+                    if (!target) return;
+                    const r = target.getBoundingClientRect();
+                    const cx = (r.left + r.right) / 2.0;
+                    if (r.width > 50 && r.height > 50 && cx >= 0 && cx <= vw) {
+                        out.push(idx);
+                    }
+                });
+                return out;
+            }"""
+            )
         for idx in sorted(candidates):
-            if idx not in expected_indices:
+            if not strict_indices and idx not in expected_indices:
                 expected_indices.append(idx)
                 expected_indices.sort()
-            if only_missing and idx in captured_indices:
-                continue
             if idx in captured_indices:
                 continue
             if not wait_canvas_ready(page, idx):
                 print(f"[WARN] canvas idx={idx} 未就绪，记入待重试", flush=True)
                 continue
-            page.wait_for_timeout(250)
-            locator = page.locator(f".js-viewer-content > :nth-child({idx + 1}) canvas.js-page-image")
-            if locator.count() > 0:
-                tmp_path = staging_dir / f"_tmp_{idx:04d}.png"
-                locator.first.screenshot(path=str(tmp_path))
-                if tmp_path.is_file() and tmp_path.stat().st_size > 0:
-                    captured_indices[idx] = tmp_path
+            clip = get_stable_canvas_clip(idx)
+            if not clip:
+                continue
+            tmp_path = staging_dir / f"_tmp_{idx:04d}.png"
+            try:
+                page.screenshot(path=str(tmp_path), clip=clip, timeout=15000)
+            except Exception as exc:
+                print(f"[WARN] screenshot idx={idx} failed: {exc}", flush=True)
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                continue
+            if not is_valid_image_file(tmp_path):
+                print(f"[WARN] invalid PNG idx={idx}, removing for retry", flush=True)
+                tmp_path.unlink(missing_ok=True)
+                continue
+            ui_err = has_viewer_ui_chrome(tmp_path)
+            if ui_err:
+                print(f"[WARN] viewer UI chrome ({ui_err}) idx={idx}, removing for retry", flush=True)
+                tmp_path.unlink(missing_ok=True)
+                continue
+            captured_indices[idx] = tmp_path
 
     def at_back_matter() -> bool:
         return page.evaluate(
@@ -523,15 +717,36 @@ def capture_episode_pages(
         }"""
         )
 
+    def get_range_pos() -> Tuple[Optional[int], Optional[int]]:
+        res = page.evaluate(
+            """() => {
+            const r = document.querySelector('input[type="range"][max]');
+            if (!r) return [null, null];
+            return [parseInt(r.value || '', 10), parseInt(r.getAttribute('max') || '', 10)];
+        }"""
+        )
+        return res[0], res[1]
+
     # 第一轮从前向后翻页截取
+    stuck_end = 0
     for _ in range(max_steps):
         scan_visible()
+        if strict_indices and len(captured_indices) == official_main_pages:
+            break
         if at_back_matter():
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(500)
             scan_visible()
             break
+        rv, rmax = get_range_pos()
+        if rv is not None and rmax is not None and rv >= rmax:
+            stuck_end += 1
+            if stuck_end >= 2:
+                scan_visible()
+                break
+        else:
+            stuck_end = 0
         page.keyboard.press("ArrowLeft")
-        page.wait_for_timeout(650)
+        page.wait_for_timeout(550)
     scan_visible()
 
     # 若存在遗漏画布索引，执行往返补抓重试
@@ -549,30 +764,56 @@ def capture_episode_pages(
             if all(i in captured_indices for i in expected_indices):
                 break
             page.keyboard.press(direction)
-            page.wait_for_timeout(700)
+            page.wait_for_timeout(600)
         scan_visible(only_missing=True)
+
+    # 二次核验已捕获图片完整性与像素门禁
+    ui_chrome_errors: List[Tuple[int, str]] = []
+    for idx in list(captured_indices.keys()):
+        if not is_valid_image_file(captured_indices[idx]):
+            captured_indices[idx].unlink(missing_ok=True)
+            del captured_indices[idx]
+            continue
+        ui_err = has_viewer_ui_chrome(captured_indices[idx])
+        if ui_err:
+            ui_chrome_errors.append((idx, ui_err))
+            captured_indices[idx].unlink(missing_ok=True)
+            del captured_indices[idx]
 
     missing_final = [i for i in expected_indices if i not in captured_indices]
     ordered_idx = sorted(captured_indices.keys())
+    dup_pairs = find_duplicate_frame_pairs([(idx, captured_indices[idx]) for idx in ordered_idx])
     captured_count = len(ordered_idx)
     expected_canvas_count = len(expected_indices)
 
-    # 双校验：不得缺少任何有效画布，且当阅读器声明页数合理（接近画布数）时校验不得小于声明页数
+    official_mismatch = (
+        official_main_pages is not None
+        and official_main_pages > 0
+        and captured_count != official_main_pages
+    )
     reader_mismatch = (
-        reader_total is not None
+        official_main_pages is None
+        and reader_total is not None
         and reader_total > 0
         and expected_canvas_count > 0
         and abs(reader_total - expected_canvas_count) <= 4
         and captured_count < reader_total
     )
-    is_complete = captured_count > 0 and not missing_final and not reader_mismatch
+    is_complete = (
+        captured_count > 0
+        and not missing_final
+        and not official_mismatch
+        and not reader_mismatch
+        and not ui_chrome_errors
+        and not dup_pairs
+    )
 
     if not is_complete:
         incomplete_dir = ep_dir / "_incomplete"
         if incomplete_dir.exists():
             shutil.rmtree(incomplete_dir)
         incomplete_dir.mkdir(parents=True, exist_ok=True)
-        pad = max(2, len(str(max(captured_count, expected_canvas_count, 1))))
+        pad = max(2, len(str(max(captured_count, expected_canvas_count, official_main_pages or 1, 1))))
         for num, idx in enumerate(ordered_idx, start=1):
             captured_indices[idx].replace(incomplete_dir / f"{num:0{pad}d}.png")
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -583,9 +824,13 @@ def capture_episode_pages(
             "episode_url": episode_url,
             "captured_pages": captured_count,
             "expected_canvas_count": expected_canvas_count,
+            "official_main_pages": official_main_pages,
             "reader_total_pages": reader_total,
             "missing_indices": missing_final,
+            "official_mismatch": official_mismatch,
             "reader_mismatch": reader_mismatch,
+            "ui_chrome_errors": ui_chrome_errors,
+            "dup_pairs": dup_pairs,
             "captured_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         }
         (incomplete_dir / "report.json").write_text(
@@ -629,6 +874,7 @@ def capture_episode_pages(
         "episode_url": episode_url,
         "page_count": captured_count,
         "expected_canvas_count": expected_canvas_count,
+        "official_main_pages": official_main_pages,
         "reader_total_pages": reader_total,
         "page_files": final_names,
         "captured_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
@@ -663,10 +909,11 @@ def main() -> None:
     parser.add_argument("--works", nargs="*", default=DEFAULT_WORKS, help="Target work titles")
     parser.add_argument("--episode", default=None, help="Specific episode number/title to fetch")
     parser.add_argument("--episode-url", default=None, help="Direct episode URL to fetch")
+    parser.add_argument("--batch-json", default=None, help="JSON list of {work_name, episode_url, episode_dir_name?, episode_title?} to fetch")
     parser.add_argument("--output-root", default=str(DEFAULT_OUTPUT_ROOT), help="Root output directory")
     parser.add_argument("--scan-all-tabs", action="store_true", help="Scan all pagination tabs in episode list")
     parser.add_argument("--export-raw", action="store_true", help="Export original Markdown and A4 PDF alongside yuan/")
-    parser.add_argument("--max-retries", type=int, default=2, help="Extra sweep passes when canvas pages are missed")
+    parser.add_argument("--max-retries", type=int, default=3, help="Extra sweep passes when canvas pages are missed")
     parser.add_argument("--dry-run", action="store_true", help="Only inspect episode status without capturing")
     parser.add_argument("--force", action="store_true", help="Overwrite existing yuan images and raw MD/PDF")
     parser.add_argument("--fail-on-incomplete", action="store_true", help="Exit with code 2 if any episode is incomplete or fails")
@@ -687,7 +934,56 @@ def main() -> None:
         page = context.new_page()
 
         try:
-            if args.episode_url:
+            if args.batch_json:
+                batch_items = json.loads(Path(args.batch_json).read_text(encoding="utf-8"))
+                total_batch = len(batch_items)
+                for b_idx, item in enumerate(batch_items, start=1):
+                    work_name = item["work_name"]
+                    ep_url = item["episode_url"]
+                    ep_title = item.get("episode_title") or ""
+                    ep_dir_name = item.get("episode_dir_name") or ""
+                    if not ep_dir_name:
+                        ep_dir_name = extract_episode_dir_name(ep_title, episode_url=ep_url)
+                    ep_dir = output_root / sanitize_filename(work_name) / ep_dir_name
+                    base_name = f"{sanitize_filename(work_name)}{ep_dir_name}"
+                    print(
+                        f"\n[BATCH {b_idx}/{total_batch}] {work_name}/{ep_dir_name} ({ep_title}) -> {ep_url}",
+                        flush=True,
+                    )
+                    if not args.force and has_archived_localization(ep_dir, base_name):
+                        print(f"[SKIP_ARCHIVED] {work_name}/{ep_dir_name}", flush=True)
+                        summary["skipped"].append(f"{work_name}/{ep_dir_name}")
+                        continue
+                    try:
+                        res = capture_episode_pages(
+                            page,
+                            ep_url,
+                            ep_dir,
+                            work_name,
+                            ep_dir_name,
+                            ep_title,
+                            max_retry_passes=args.max_retries,
+                        )
+                        if res["status"] != "ok":
+                            print(
+                                f"[INCOMPLETE] {work_name}/{ep_dir_name} captured={res['captured_pages']}/"
+                                f"{res.get('official_main_pages') or res['expected_canvas_count']} -> {ep_dir / '_incomplete'}",
+                                flush=True,
+                            )
+                            summary["incomplete"].append(f"{work_name}/{ep_dir_name}")
+                        else:
+                            print(
+                                f"[CAPTURED] {work_name}/{ep_dir_name} pages={res['page_count']}/{res.get('official_main_pages')}",
+                                flush=True,
+                            )
+                            summary["captured"].append(f"{work_name}/{ep_dir_name}")
+                            if args.export_raw:
+                                generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
+                    except Exception as exc:
+                        print(f"[ERROR] {work_name}/{ep_dir_name}: {exc}", flush=True)
+                        summary["failed"].append(f"{work_name}/{ep_dir_name}: {exc}")
+
+            elif args.episode_url:
                 if not args.works:
                     raise RuntimeError("Please pass --works <work_name> when using --episode-url")
                 work_name = args.works[0]
@@ -741,92 +1037,91 @@ def main() -> None:
                 if args.export_raw:
                     md_path, pdf_path = generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
                     print(f"[EXPORT_RAW] md={md_path}, pdf={pdf_path}", flush=True)
-                return
+            else:
+                entry_map = find_series_entry_urls(page, args.series_url, args.works)
+                print(f"[SERIES_ENTRIES] {entry_map}", flush=True)
+                for w in args.works:
+                    if w not in entry_map:
+                        print(f"[NOT_FOUND_ON_SERIES_PAGE] {w} on {args.series_url}", flush=True)
 
-            entry_map = find_series_entry_urls(page, args.series_url, args.works)
-            print(f"[SERIES_ENTRIES] {entry_map}", flush=True)
-            for w in args.works:
-                if w not in entry_map:
-                    print(f"[NOT_FOUND_ON_SERIES_PAGE] {w} on {args.series_url}", flush=True)
+                for work_name, entry_url in entry_map.items():
+                    episodes = collect_episodes_from_work_page(
+                        page,
+                        entry_url,
+                        scan_all_tabs=args.scan_all_tabs or bool(args.episode),
+                    )
+                    print(f"\n=== {work_name} (scanned {len(episodes)} episodes) ===", flush=True)
 
-            for work_name, entry_url in entry_map.items():
-                episodes = collect_episodes_from_work_page(
-                    page,
-                    entry_url,
-                    scan_all_tabs=args.scan_all_tabs or bool(args.episode),
-                )
-                print(f"\n=== {work_name} (scanned {len(episodes)} episodes) ===", flush=True)
+                    for ep in episodes:
+                        ep_title = ep["title"]
+                        ep_dir_name = extract_episode_dir_name(ep_title, episode_url=ep.get("href"))
 
-                for ep in episodes:
-                    ep_title = ep["title"]
-                    ep_dir_name = extract_episode_dir_name(ep_title, episode_url=ep.get("href"))
+                        if args.episode:
+                            want = extract_episode_dir_name(args.episode)
+                            if ep_dir_name != want and args.episode not in ep_title:
+                                continue
 
-                    if args.episode:
-                        want = extract_episode_dir_name(args.episode)
-                        if ep_dir_name != want and args.episode not in ep_title:
+                        if not ep["isFree"]:
+                            if args.episode:
+                                print(f"[SKIP_PAID] {work_name} {ep_title} requires {ep['priceText'] or 'payment'}", flush=True)
                             continue
 
-                    if not ep["isFree"]:
-                        if args.episode:
-                            print(f"[SKIP_PAID] {work_name} {ep_title} requires {ep['priceText'] or 'payment'}", flush=True)
-                        continue
+                        ep_dir = output_root / sanitize_filename(work_name) / ep_dir_name
+                        base_name = f"{sanitize_filename(work_name)}{ep_dir_name}"
 
-                    ep_dir = output_root / sanitize_filename(work_name) / ep_dir_name
-                    base_name = f"{sanitize_filename(work_name)}{ep_dir_name}"
+                        if not args.force and has_archived_localization(ep_dir, base_name):
+                            print(f"[SKIP_ARCHIVED] {work_name} {ep_title} -> {ep_dir}", flush=True)
+                            summary["skipped"].append(f"{work_name}/{ep_dir_name}")
+                            continue
 
-                    if not args.force and has_archived_localization(ep_dir, base_name):
-                        print(f"[SKIP_ARCHIVED] {work_name} {ep_title} -> {ep_dir}", flush=True)
-                        summary["skipped"].append(f"{work_name}/{ep_dir_name}")
-                        continue
+                        has_yuan = yuan_is_ready(ep_dir)
+                        raw_ready = (not args.export_raw) or (
+                            (ep_dir / f"{base_name}.md").is_file()
+                            and is_valid_pdf(ep_dir / f"{base_name}.pdf", expected_pages=len(list_images(ep_dir / "yuan")))
+                        )
 
-                    has_yuan = yuan_is_ready(ep_dir)
-                    raw_ready = (not args.export_raw) or (
-                        (ep_dir / f"{base_name}.md").is_file()
-                        and is_valid_pdf(ep_dir / f"{base_name}.pdf", expected_pages=len(list_images(ep_dir / "yuan")))
-                    )
+                        if has_yuan and raw_ready and not args.force:
+                            print(f"[SKIP_EXISTS] {work_name} {ep_title} -> {ep_dir}", flush=True)
+                            summary["skipped"].append(f"{work_name}/{ep_dir_name}")
+                            continue
 
-                    if has_yuan and raw_ready and not args.force:
-                        print(f"[SKIP_EXISTS] {work_name} {ep_title} -> {ep_dir}", flush=True)
-                        summary["skipped"].append(f"{work_name}/{ep_dir_name}")
-                        continue
+                        if args.dry_run:
+                            status = "NEED_EXPORT_RAW" if has_yuan else "NEED_CAPTURE"
+                            print(f"[DRY_RUN] {work_name} {ep_title} ({status}) url={ep['href']}", flush=True)
+                            continue
 
-                    if args.dry_run:
-                        status = "NEED_EXPORT_RAW" if has_yuan else "NEED_CAPTURE"
-                        print(f"[DRY_RUN] {work_name} {ep_title} ({status}) url={ep['href']}", flush=True)
-                        continue
-
-                    try:
-                        if not has_yuan or args.force:
-                            print(f"[CAPTURING] {work_name} {ep_title} -> {ep_dir / 'yuan'}", flush=True)
-                            res = capture_episode_pages(
-                                page,
-                                ep["href"],
-                                ep_dir,
-                                work_name,
-                                ep_dir_name,
-                                ep_title,
-                                max_retry_passes=args.max_retries,
-                            )
-                            if res["status"] != "ok":
-                                print(
-                                    f"[INCOMPLETE] {work_name}/{ep_dir_name} captured={res['captured_pages']}/"
-                                    f"{res['expected_canvas_count']} reader={res['reader_total_pages']} -> {ep_dir / '_incomplete'}",
-                                    flush=True,
+                        try:
+                            if not has_yuan or args.force:
+                                print(f"[CAPTURING] {work_name} {ep_title} -> {ep_dir / 'yuan'}", flush=True)
+                                res = capture_episode_pages(
+                                    page,
+                                    ep["href"],
+                                    ep_dir,
+                                    work_name,
+                                    ep_dir_name,
+                                    ep_title,
+                                    max_retry_passes=args.max_retries,
                                 )
-                                summary["incomplete"].append(f"{work_name}/{ep_dir_name}")
-                                continue
-                            print(f"[CAPTURED] {work_name}/{ep_dir_name} pages={res['page_count']}", flush=True)
-                            summary["captured"].append(f"{work_name}/{ep_dir_name}")
-                        else:
-                            print(f"[REUSE_YUAN] {work_name} {ep_title}", flush=True)
+                                if res["status"] != "ok":
+                                    print(
+                                        f"[INCOMPLETE] {work_name}/{ep_dir_name} captured={res['captured_pages']}/"
+                                        f"{res.get('official_main_pages') or res['expected_canvas_count']} reader={res['reader_total_pages']} -> {ep_dir / '_incomplete'}",
+                                        flush=True,
+                                    )
+                                    summary["incomplete"].append(f"{work_name}/{ep_dir_name}")
+                                    continue
+                                print(f"[CAPTURED] {work_name}/{ep_dir_name} pages={res['page_count']}", flush=True)
+                                summary["captured"].append(f"{work_name}/{ep_dir_name}")
+                            else:
+                                print(f"[REUSE_YUAN] {work_name} {ep_title}", flush=True)
 
-                        if args.export_raw:
-                            md_out, pdf_out = generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
-                            print(f"[EXPORT_RAW] md={md_out}, pdf={pdf_out}", flush=True)
-                    except Exception as exc:
-                        print(f"[ERROR] {work_name}/{ep_dir_name}: {exc}", flush=True)
-                        summary["failed"].append(f"{work_name}/{ep_dir_name}: {exc}")
-                        continue
+                            if args.export_raw:
+                                md_out, pdf_out = generate_markdown_and_pdf(ep_dir, work_name, ep_dir_name, force=args.force)
+                                print(f"[EXPORT_RAW] md={md_out}, pdf={pdf_out}", flush=True)
+                        except Exception as exc:
+                            print(f"[ERROR] {work_name}/{ep_dir_name}: {exc}", flush=True)
+                            summary["failed"].append(f"{work_name}/{ep_dir_name}: {exc}")
+                            continue
         finally:
             context.close()
             browser.close()
